@@ -2026,6 +2026,27 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     (m.java.patterns || []).forEach(p => macroPatterns.set(p.constant, p.value));
   });
 
+  /* A continuous-rotation servo is a different Java class from a positional one
+   * - CRServo takes setPower, Servo takes setPosition, and neither has the
+   * other's method. The profile does not say which a servo is, so this reads
+   * the macro bodies: how a servo is actually driven is better evidence than a
+   * label would be. Declaring the wrong class fails the build on the Hub with
+   * "cannot find symbol: setPower", which is what sent us looking. */
+  const servoDriven = {};
+  macros.forEach(m => {
+    (m.java.body || []).forEach(line => {
+      Array.from(macroServos).forEach(name => {
+        const k = servoDriven[name] || (servoDriven[name] = { power: false, position: false });
+        if (line.includes(name + ".setPower(")) k.power = true;
+        if (line.includes(name + ".setPosition(")) k.position = true;
+      });
+    });
+  });
+  const crServos = Array.from(macroServos).filter(n => servoDriven[n] && servoDriven[n].power && !servoDriven[n].position);
+  const posServos = Array.from(macroServos).filter(n => !crServos.includes(n));
+  const mixedServos = Array.from(macroServos).filter(n => servoDriven[n] && servoDriven[n].power && servoDriven[n].position);
+  const servoClass = (n) => (crServos.includes(n) ? "CRServo" : "Servo");
+
   /* Mechanism motors keep the behaviour set in BotBuilder, so an arm that holds
    * position in TeleOp holds it here too. Built here rather than inside
    * initHardware because finish() is emitted first and needs the encoder map. */
@@ -2248,6 +2269,19 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     ].join("\n");
   }
 
+  if (mixedServos.length) {
+    return [
+      "// " + className + " cannot be generated.",
+      "//",
+      `// ${mixedServos.join(", ")} ${mixedServos.length > 1 ? "are" : "is"} driven with both setPosition and setPower`,
+      "// across the profile's macros. No servo class has both: a positional servo",
+      "// (Servo) takes setPosition, a continuous-rotation one (CRServo) takes",
+      "// setPower. One of those macros is addressing the wrong kind of servo.",
+      "//",
+      "// Fix it in BotBuilder and re-export the profile.",
+    ].join("\n");
+  }
+
   const missingSensors = needs.colorSensors.filter(n => !sensorsById[n]);
   if (missingSensors.length || (needs.colorSensors.length && !jh.seesHue)) {
     return [
@@ -2276,7 +2310,8 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     "import com.qualcomm.robotcore.hardware.DcMotorEx;",
     "import com.qualcomm.robotcore.hardware.DcMotorSimple;",
     "import com.qualcomm.robotcore.hardware.IMU;");
-  if (macroServos.size || macroBlinkin) P("import com.qualcomm.robotcore.hardware.Servo;");
+  if (posServos.length || macroBlinkin) P("import com.qualcomm.robotcore.hardware.Servo;");
+  if (crServos.length) P("import com.qualcomm.robotcore.hardware.CRServo;");
   if (motion.logRuns) {
     // RobotLog writes into the Robot Controller log, which is the only thing the
     // Manage page will hand back. A CSV on /sdcard is unreachable without ADB.
@@ -2452,7 +2487,7 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
   if (hasBranch && jh.tagFields) P("", ...jh.tagFields);
   if (hasBranch && jh.clusterJava) P("", ...jh.clusterJava);
   Array.from(macroMotors).forEach(m => P(`    private DcMotorEx ${m};`));
-  Array.from(macroServos).forEach(m => P(`    private Servo ${m};`));
+  Array.from(macroServos).forEach(m => P(`    private ${servoClass(m)} ${m};`));
   if (macroBlinkin) P("    private Servo blinkin;");
   P("",
     "    private double poseX, poseY, poseHeading;",
@@ -2746,6 +2781,13 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
       P(`        ${m}.setPower(0);`);
     });
   }
+  /* A continuous-rotation servo left at power keeps turning after the path
+   * ends, exactly like a latched motor, so it gets zeroed here too. A
+   * positional servo holds where it was put and needs nothing. */
+  if (crServos.length) {
+    P("        // Continuous-rotation servos keep turning until told otherwise.");
+    crServos.forEach(n => P(`        ${n}.setPower(0);`));
+  }
   if (needLimelight) P("        if (limelight != null) limelight.stop();");
   P('        telemetry.addLine(aborted ? "PATH ABORTED - see the reason above" : "Path complete");',
     ...(usesFailSoft ? [
@@ -2807,7 +2849,7 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     const k = auxPIDF[m];
     if (k) P(`        ${m}.setVelocityPIDFCoefficients(${k.p}, ${k.i}, ${k.d}, ${k.f});`);
   });
-  Array.from(macroServos).forEach(m => P(`        ${m} = hardwareMap.get(Servo.class, "${m}");`));
+  Array.from(macroServos).forEach(m => P(`        ${m} = hardwareMap.get(${servoClass(m)}.class, "${m}");`));
   if (macroBlinkin) P('        blinkin = hardwareMap.get(Servo.class, "blinkin");');
   needs.colorSensors.forEach(n => {
     const sd = sensorsById[n];
