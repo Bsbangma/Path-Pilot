@@ -2088,6 +2088,45 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
   const seasonTagById = Object.fromEntries((season.tags || []).map(t => [Number(t.id), t]));
   const usesFix = fixTagIds.length > 0;
   const usesShake = actionSlots.some(x => x.action === "shake");
+  /* Per-waypoint tolerance and fail-soft both change driveTo's shape, so they
+   * are emitted only when a waypoint actually asks for them: a path that uses
+   * neither generates exactly the file it generated before they existed. */
+  const tolOf = (w) => {
+    const pt = Number(w && w.posTol), ht = Number(w && w.headTol);
+    return { pos: Number.isFinite(pt) && pt > 0 ? pt : null,
+             head: Number.isFinite(ht) && ht > 0 ? ht : null };
+  };
+  const armWaypoints = (brs) => (brs || []).flatMap(br =>
+    [...(br.rules || []).map(r => r.arm), br.fallbackArm]
+      .filter(a => a && a !== "continue")
+      .flatMap(a => a.waypoints || []));
+  const allLegWaypoints = [...waypoints, ...armWaypoints(branches)];
+  const usesTol = allLegWaypoints.some(w => { const t = tolOf(w); return t.pos !== null || t.head !== null; });
+  const usesFailSoft = allLegWaypoints.some(w => w && w.onTimeout === "continue");
+  /* One leg's call. Three shapes, so a path using neither feature is spelled
+   * exactly as it was before they existed. */
+  const legCall = (wp, onFail, bail) => {
+    const t = tolOf(wp);
+    const args = [Number(wp.x).toFixed(1), Number(wp.y).toFixed(1), wp.heading];
+    if (usesTol && (t.pos !== null || t.head !== null)) {
+      args.push((t.pos !== null ? t.pos : motion.posTolerance).toFixed(1));
+      args.push((t.head !== null ? t.head : motion.headingTolerance).toFixed(1));
+    }
+    const call = `driveTo(${args.join(", ")})`;
+    if (usesFailSoft && wp.onTimeout === "continue") {
+      /* A runaway still ends the path; a timeout here is logged and stepped over. */
+      return [`if (!${call}) {`,
+              `    if (legRunaway) { ${bail} }`,
+              ...(motion.logRuns ? [`    line("SKIP," + legIndex);`] : []),
+              `    legsSkipped++;`,
+              `    aborted = false;`,
+              `    telemetry.addLine("leg " + legIndex + " timed out - carrying on");`,
+              `}`];
+    }
+    /* onFail is spelled by the caller so an unchanged leg is byte-for-byte the
+     * line it was before this existed - braces included. */
+    return [`if (!${call}) ${onFail}`];
+  };
   /* A branch condition needs the camera just as much as a tag action does, and
    * without this the field, the imports and the init would all be skipped and
    * the branch code would not compile. */
@@ -2425,6 +2464,14 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     "    private final ElapsedTime macroTimer = new ElapsedTime();",
     "    private int legIndex = 0;",
     "    private boolean aborted = false;",
+    ...(usesFailSoft ? [
+    "    /* Set only by the runaway guard. A leg marked \"carry on\" ignores a plain",
+    "     * timeout - the robot knows where it is, it just could not get there - but a",
+    "     * runaway means the pose itself is wrong, and driving on from a pose that is",
+    "     * lying is how a robot crosses the field into a wall. So a runaway always",
+    "     * ends the path, whatever the waypoint asked for. */",
+    "    private boolean legRunaway = false;",
+    "    private int legsSkipped = 0;"] : []),
     "");
 
   if (motion.logRuns) {
@@ -2539,7 +2586,7 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     if (!reachable) return;
     const leg = timing.legs[i];
     P(`        // Waypoint ${i + 1} — (${wp.x.toFixed(1)}, ${wp.y.toFixed(1)}) @ ${wp.heading}deg  [~${leg.move.toFixed(1)}s]`);
-    P(`        if (!driveTo(${wp.x.toFixed(1)}, ${wp.y.toFixed(1)}, ${wp.heading})) { finish(); return; }`);
+    legCall(wp, "{ finish(); return; }", "finish(); return;").forEach(l => P(`        ${l}`));
     season.renderEmit(wp.action, wp.actionParams || {}, ctx).forEach(line => P(`        ${line}`));
     /* Runs as the robot leaves, before the next leg's driveTo. A macro built
      * from no-wait steps returns in a millisecond, so a flywheel spins up or a
@@ -2566,8 +2613,8 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     P(`    /** Branch arm: ${arm.name}. Runs from wherever the branch left the robot. */`,
       `    private boolean ${name}() {`);
     (arm.waypoints || []).forEach((wp, i) => {
-      P(`        // ${arm.name} ${i + 1} — (${Number(wp.x).toFixed(1)}, ${Number(wp.y).toFixed(1)}) @ ${wp.heading}deg`,
-        `        if (!driveTo(${Number(wp.x).toFixed(1)}, ${Number(wp.y).toFixed(1)}, ${wp.heading})) return false;`);
+      P(`        // ${arm.name} ${i + 1} — (${Number(wp.x).toFixed(1)}, ${Number(wp.y).toFixed(1)}) @ ${wp.heading}deg`);
+      legCall(wp, "return false;", "return false;").forEach(l => P(`        ${l}`));
       season.renderEmit(wp.action, wp.actionParams || {}, ctx).forEach(l => P(`        ${l}`));
       const dep = season.renderEmit(wp.departAction || "none", wp.departActionParams || {}, ctx);
       if (dep.length) { P(`        // leaving ${arm.name} ${i + 1}`); dep.forEach(l => P(`        ${l}`)); }
@@ -2577,7 +2624,12 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
 
   if (motion.logRuns) {
     const planned = waypoints.map((wp, i) =>
-      `PLAN,${i + 1},${wp.x.toFixed(1)},${wp.y.toFixed(1)},${wp.heading},${wp.action}`);
+      `PLAN,${i + 1},${wp.x.toFixed(1)},${wp.y.toFixed(1)},${wp.heading},${wp.action}` +
+      (usesTol || usesFailSoft
+        ? `,${(tolOf(wp).pos !== null ? tolOf(wp).pos : motion.posTolerance).toFixed(1)}` +
+          `,${(tolOf(wp).head !== null ? tolOf(wp).head : motion.headingTolerance).toFixed(1)}` +
+          `,${wp.onTimeout === "continue" ? "soft" : "abort"}`
+        : ""));
     /* An arm's legs are numbered from 1 as well, so its plan goes in its own row
      * type. The old parser ignores a row it does not know, and the BRANCH row
      * written at run time says which of these actually happened. */
@@ -2587,7 +2639,12 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
       arms.forEach(({ i, arm }) => {
         if (!arm || arm === "continue") return;
         (arm.waypoints || []).forEach((wp, j) => planned.push(
-          `PLANA,${br.point},${i},${j + 1},${Number(wp.x).toFixed(1)},${Number(wp.y).toFixed(1)},${wp.heading},${wp.action}`));
+          `PLANA,${br.point},${i},${j + 1},${Number(wp.x).toFixed(1)},${Number(wp.y).toFixed(1)},${wp.heading},${wp.action}` +
+          (usesTol || usesFailSoft
+            ? `,${(tolOf(wp).pos !== null ? tolOf(wp).pos : motion.posTolerance).toFixed(1)}` +
+              `,${(tolOf(wp).head !== null ? tolOf(wp).head : motion.headingTolerance).toFixed(1)}` +
+              `,${wp.onTimeout === "continue" ? "soft" : "abort"}`
+            : "")));
       });
     });
     P("    /**",
@@ -2691,6 +2748,8 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
   }
   if (needLimelight) P("        if (limelight != null) limelight.stop();");
   P('        telemetry.addLine(aborted ? "PATH ABORTED - see the reason above" : "Path complete");',
+    ...(usesFailSoft ? [
+    '        if (legsSkipped > 0) telemetry.addData("legs skipped", legsSkipped + " timed out, stepped over");'] : []),
     '        telemetry.addData("final pose", "%.1f, %.1f @ %.0f", poseX, poseY, poseHeading);',
     '        telemetry.addData("legs completed", legIndex + (aborted ? " (last one failed)" : ""));');
   if (motion.logRuns) P("        logFlush();");
@@ -2843,9 +2902,27 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
 
   /* ---------------- motion ---------------- */
   P("    // ================= motion =================",
-    "    /** Drives to a field pose and settles. False if the leg timed out. */",
+    ...(usesTol ? [
+    "    /** Drives to a field pose and settles, using the global tolerances. */",
     "    private boolean driveTo(double targetX, double targetY, double targetHeadingDeg) {",
+    "        return driveTo(targetX, targetY, targetHeadingDeg, POS_TOLERANCE, HEADING_TOLERANCE);",
+    "    }",
+    "",
+    "    /**",
+    "     * Drives to a field pose and settles. False if the leg timed out.",
+    "     *",
+    "     * posTol and headTol are per-waypoint: a waypoint where being close is",
+    "     * enough can pass a looser pair than the global, which is what stops a leg",
+    "     * timing out on a position the robot physically cannot reach. They widen",
+    "     * the arrival test only - the timeout, the runaway guard and the settle are",
+    "     * unchanged, so a loose waypoint is not a slower one.",
+    "     */",
+    "    private boolean driveTo(double targetX, double targetY, double targetHeadingDeg,",
+    "                            double posTol, double headTol) {"] : [
+    "    /** Drives to a field pose and settles. False if the leg timed out. */",
+    "    private boolean driveTo(double targetX, double targetY, double targetHeadingDeg) {"]),
     "        legIndex++;",
+    ...(usesFailSoft ? ["        legRunaway = false;"] : []),
     "        legTimer.reset();",
     "        settleTimer.reset();",
     "",
@@ -2876,8 +2953,8 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     "            double posError = Math.hypot(dx, dy);",
     "            double headError = wrap(targetHeadingDeg - poseHeading);",
     "",
-    "            boolean posOk = posError <= POS_TOLERANCE;",
-    "            boolean headOk = Math.abs(headError) <= HEADING_TOLERANCE;",
+    `            boolean posOk = posError <= ${usesTol ? "posTol" : "POS_TOLERANCE"};`,
+    `            boolean headOk = Math.abs(headError) <= ${usesTol ? "headTol" : "HEADING_TOLERANCE"};`,
     "",
     "            if (posOk && headOk) {",
     "                if (!inTolerance) { inTolerance = true; settleTimer.reset(); }",
@@ -2902,6 +2979,7 @@ function generateOpMode({ className, season, alliance, startPose, waypoints, mot
     "             * timeout handles it. Measuring divergence from the closest approach",
     "             * instead aborted good legs that overshot by a few inches. */",
     "            if (guardArmed && !madeProgress && posError > startPosError + RUNAWAY_MARGIN) {",
+    ...(usesFailSoft ? ["                legRunaway = true;"] : []),
     ...(motion.logRuns ? ['                logRow(targetX, targetY, targetHeadingDeg, posError, headError, 0, 0, "RUNAWAY");'] : []),
     "                stopDrive();",
     "                aborted = true;",
@@ -3348,7 +3426,11 @@ function parseRunLog(text) {
         run.start = { x: +f[1], y: +f[2], heading: +f[3] };
         break;
       case "PLAN":
-        run.planned.push({ index: +f[1], x: +f[2], y: +f[3], heading: +f[4], action: f[5] || "none" });
+        /* The last three fields only appear when a path uses per-waypoint
+         * tolerance or fail-soft, so an older log still parses. Worth keeping:
+         * an ARRIVED at 5.2in looks wrong until you know the leg allowed 6. */
+        run.planned.push({ index: +f[1], x: +f[2], y: +f[3], heading: +f[4], action: f[5] || "none",
+          ...(f.length > 6 ? { posTol: +f[6], headTol: +f[7], onTimeout: (f[8] || "abort").trim() } : {}) });
         break;
       // An arm's legs number from 1 like the main path's, so they are kept apart
       // by branch point and arm rather than merged into run.planned.
@@ -3366,6 +3448,11 @@ function parseRunLog(text) {
        * The jump on an OK row is a direct measurement of accumulated drift. */
       /* One row per shake, so a run tells you it happened and with what numbers
        * - the pose barely moves, so the D rows alone would not show it. */
+      /* A leg that timed out on a waypoint marked "carry on". The path kept
+       * going, so there is no TIMEOUT outcome to find it by. */
+      case "SKIP":
+        (run.skips = run.skips || []).push({ leg: +f[1] });
+        break;
       case "SHAKE":
         (run.shakes = run.shakes || []).push({
           t: +f[1], leg: +f[2], axis: +f[3], cycles: +f[4],
@@ -4722,6 +4809,43 @@ function PathPilot() {
                   {renderActionParams(selectedWp.action, selectedWp.actionParams,
                     (v) => updateWaypoint(selectedWp.id, "actionParams", v), "waypoint")}
 
+                  {/* Arrival rules. Blank tolerance = use the Motion tab's value;
+                    * a looser one lets a leg finish at a position the robot cannot
+                    * quite reach, which is what otherwise times out. */}
+                  <div style={{ marginTop: "4px", paddingTop: "10px", borderTop: "1px solid #3f3f46" }}>
+                    <label style={LB}>Arrival</label>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "8px" }}>
+                      <div>
+                        <label style={{ ...LB, fontSize: "10px" }}>Position tol. (in)</label>
+                        <input type="number" step={0.5} min={0.5} style={IN}
+                               placeholder={String(motion.posTolerance)}
+                               value={selectedWp.posTol ?? ""}
+                               onChange={(e) => updateWaypoint(selectedWp.id, "posTol",
+                                 e.target.value === "" ? undefined : Number(e.target.value))} />
+                      </div>
+                      <div>
+                        <label style={{ ...LB, fontSize: "10px" }}>Heading tol. (°)</label>
+                        <input type="number" step={1} min={1} style={IN}
+                               placeholder={String(motion.headingTolerance)}
+                               value={selectedWp.headTol ?? ""}
+                               onChange={(e) => updateWaypoint(selectedWp.id, "headTol",
+                                 e.target.value === "" ? undefined : Number(e.target.value))} />
+                      </div>
+                    </div>
+                    <label style={{ ...LB, fontSize: "10px" }}>If this leg times out</label>
+                    <select value={selectedWp.onTimeout || "abort"} style={IN}
+                            onChange={(e) => updateWaypoint(selectedWp.id, "onTimeout", e.target.value)}>
+                      <option value="abort">stop the auto</option>
+                      <option value="continue">carry on to the next waypoint</option>
+                    </select>
+                    {selectedWp.onTimeout === "continue" && (
+                      <div style={{ fontSize: "11px", color: "#71717a", lineHeight: 1.5, marginTop: "6px" }}>
+                        A runaway still stops the auto — only a plain timeout is stepped over.
+                        {selIdx === waypoints.length - 1 && " This is the last waypoint, so there is nothing to carry on to."}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Fires as the robot leaves, before the next leg. A macro of
                     * no-wait steps costs nothing and keeps working while driving. */}
                   <div style={{ marginTop: "4px", paddingTop: "10px", borderTop: "1px solid #3f3f46" }}>
@@ -5168,6 +5292,20 @@ function PathPilot() {
                     ))}
                   </div>
                 </div>
+
+                {(run.skips || []).length > 0 && (
+                  <div style={CARD}>
+                    <div style={{ fontSize: "12px", fontWeight: 500, marginBottom: "8px", color: "#a1a1aa" }}>Legs stepped over</div>
+                    <div style={{ fontSize: "12.5px", lineHeight: 1.9, color: "#FBBF24" }}>
+                      {(run.skips || []).map((x, i) => (
+                        <div key={i}>Leg {x.leg} timed out — the path carried on</div>
+                      ))}
+                    </div>
+                    <div style={{ fontSize: "11px", color: "#a1a1aa", marginTop: "6px" }}>
+                      The auto finished, so these cost their full leg timeout rather than the run.
+                    </div>
+                  </div>
+                )}
 
                 {(run.shakes || []).length > 0 && (
                   <div style={CARD}>
